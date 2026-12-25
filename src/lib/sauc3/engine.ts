@@ -1,3 +1,5 @@
+import { StageMeter } from "./stage-meter.ts";
+import { sanitizeGain, recommendGain, matchGain, type LevelReading } from "./gain.ts";
 import { analyzeTake, buildPeaks } from "@/lib/sauc3/analyze";
 import {
   DELAY_NOTES,
@@ -23,6 +25,9 @@ type Built = {
   dispose: () => void;
 };
 
+type MeteredBuilt = Built & { processor: Built; before: StageMeter; after: StageMeter };
+export type StageSnap = { id: string; input: LevelReading; output: LevelReading };
+
 type TrackChain = {
   entry: GainNode;
   trim: GainNode;
@@ -31,8 +36,12 @@ type TrackChain = {
   preAnalyser: AnalyserNode;
   stagedAnalyser: AnalyserNode;
   postAnalyser: AnalyserNode;
-  modules: Map<string, Built>;
-  orderKey: string;
+  modules: Map<string, MeteredBuilt>;
+  rack: ModuleDef[];
+  measureKey: string;
+  meterTime: number;
+  stageSnaps: StageSnap[];
+  orderKey: string | null;
 };
 
 type Snapshot = {
@@ -72,7 +81,7 @@ function mixdown(buffer: AudioBuffer) {
   return mono;
 }
 
-class RackEngine {
+export class RackEngine {
   private ctx: AudioContext | null = null;
   private masterSum: GainNode | null = null;
   private masterGain: GainNode | null = null;
@@ -145,6 +154,44 @@ class RackEngine {
     };
   }
 
+  stageMeters(trackId: TrackId): StageSnap[] {
+    const chain = this.chains.get(trackId);
+    const ctx = this.ctx;
+    if (!chain || !ctx || ctx.state !== "running") return [];
+    if (ctx.currentTime - chain.meterTime < 0.09) return chain.stageSnaps;
+    chain.meterTime = ctx.currentTime;
+    chain.stageSnaps = chain.rack.map((module) => {
+      const built = chain.modules.get(module.id)!;
+      return { id: module.id, input: built.before.read(ctx.currentTime), output: built.after.read(ctx.currentTime) };
+    });
+    return chain.stageSnaps;
+  }
+
+  gainAdvice(trackId: TrackId, id: string, mode: "stage" | "match") {
+    const chain = this.chains.get(trackId);
+    if (!chain || !this.ctx || this.ctx.state !== "running" || (!this.playing && !this.recording)) return null;
+    const index = chain.rack.findIndex((module) => module.id === id && module.kind === "gain" && module.enabled);
+    if (index < 0) return null;
+    const built = chain.modules.get(id)!;
+    const now = this.ctx.currentTime;
+    const input = built.before.history.value(now);
+    if (mode === "stage") return recommendGain(input);
+    const previous = chain.rack.slice(0, index).reverse().find((module) => module.enabled);
+    if (!previous) return null;
+    return matchGain(input, chain.modules.get(previous.id)!.before.history.value(now));
+  }
+
+  private resetStageHistory() {
+    for (const chain of this.chains.values()) {
+      chain.meterTime = -1;
+      chain.stageSnaps = [];
+      for (const built of chain.modules.values()) {
+        built.before.history.reset();
+        built.after.history.reset();
+      }
+    }
+  }
+
   async unlock() {
     if (!this.ctx) {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -157,6 +204,7 @@ class RackEngine {
 
   async ingestBuffer(trackId: TrackId, buffer: AudioBuffer) {
     await this.unlock();
+    this.resetStageHistory();
     this.buffers.set(trackId, buffer);
   }
 
@@ -166,6 +214,7 @@ class RackEngine {
     const copy = new Float32Array(samples.length);
     copy.set(samples);
     buffer.copyToChannel(copy as unknown as Float32Array<ArrayBuffer>, 0);
+    this.resetStageHistory();
     this.buffers.set(trackId, buffer);
   }
 
@@ -173,6 +222,7 @@ class RackEngine {
     const ctx = await this.unlock();
     const encoded = await file.arrayBuffer();
     const buffer = await ctx.decodeAudioData(encoded.slice(0));
+    this.resetStageHistory();
     this.buffers.set(trackId, buffer);
     const samples = mixdown(buffer);
     return this.describe(file.name.replace(/\.[^.]+$/, ""), samples, buffer.sampleRate, buffer.duration, trackId);
@@ -203,6 +253,12 @@ class RackEngine {
         this.chains.set(track.id, chain);
         chain.fader.connect(this.masterSum);
       }
+      const measureKey = JSON.stringify([track.trimDb, track.hpfHz, track.polarity, track.rack, snapshot.bpm]);
+      if (measureKey !== chain.measureKey) {
+        chain.measureKey = measureKey;
+        this.resetStageHistory();
+      }
+      chain.rack = track.rack;
       const sign = track.polarity ? -1 : 1;
       chain.trim.gain.setTargetAtTime(dbToGain(track.trimDb) * sign, ctx.currentTime, 0.015);
       chain.hpf.frequency.setTargetAtTime(Math.max(18, track.hpfHz), ctx.currentTime, 0.02);
@@ -235,6 +291,7 @@ class RackEngine {
     }
     this.stopSources();
     if (this.offset >= this.duration() - 0.03) this.offset = 0;
+    this.resetStageHistory();
     const when = ctx.currentTime + 0.05;
     this.startedAt = when;
     let started = 0;
@@ -259,6 +316,7 @@ class RackEngine {
   }
 
   pause() {
+    this.resetStageHistory();
     if (this.recording) {
       void this.finishRecording();
       return;
@@ -276,6 +334,7 @@ class RackEngine {
       void this.finishRecording();
       return;
     }
+    this.resetStageHistory();
     this.playing = false;
     this.offset = 0;
     this.stopSources();
@@ -465,8 +524,12 @@ class RackEngine {
       preAnalyser,
       stagedAnalyser,
       postAnalyser,
+      rack: [],
+      measureKey: "",
+      meterTime: -1,
+      stageSnaps: [],
       modules: new Map(),
-      orderKey: "",
+      orderKey: null,
     };
   }
 
@@ -476,26 +539,47 @@ class RackEngine {
       if (!live.has(id)) {
         built.dispose();
         chain.modules.delete(id);
-        chain.orderKey = "";
+        chain.orderKey = null;
       }
     }
     for (const module of rack) {
       if (!chain.modules.has(module.id)) {
-        chain.modules.set(module.id, this.buildModule(ctx, module));
-        chain.orderKey = "";
+        const processor = this.buildModule(ctx, module);
+        const input = ctx.createGain();
+        const output = ctx.createGain();
+        const before = new StageMeter(ctx);
+        const after = new StageMeter(ctx);
+        chain.modules.set(module.id, {
+          input, output, processor, before, after,
+          update: processor.update,
+          dispose: () => {
+            safeDisconnect(input); safeDisconnect(output);
+            before.dispose(); after.dispose(); processor.dispose();
+          },
+        });
+        chain.orderKey = null;
       }
     }
   }
 
   private relink(chain: TrackChain, rack: ModuleDef[]) {
     safeDisconnect(chain.hpf);
-    for (const built of chain.modules.values()) safeDisconnect(built.output);
+    for (const built of chain.modules.values()) {
+      safeDisconnect(built.input);
+      safeDisconnect(built.output);
+      safeDisconnect(built.processor.output);
+    }
     let node: AudioNode = chain.hpf;
     for (const module of rack) {
-      if (!module.enabled) continue;
       const built = chain.modules.get(module.id);
       if (!built) continue;
       node.connect(built.input);
+      built.input.connect(built.before.input);
+      if (module.enabled) {
+        built.input.connect(built.processor.input);
+        built.processor.output.connect(built.output);
+      } else built.input.connect(built.output);
+      built.output.connect(built.after.input);
       node = built.output;
     }
     node.connect(chain.fader);
@@ -504,6 +588,8 @@ class RackEngine {
 
   private buildModule(ctx: AudioContext, module: ModuleDef): Built {
     switch (module.kind) {
+      case "gain":
+        return this.buildGain(ctx);
       case "eq":
         return this.buildEq(ctx);
       case "comp":
@@ -519,6 +605,16 @@ class RackEngine {
       case "limit":
         return this.buildLimit(ctx);
     }
+  }
+
+  private buildGain(ctx: AudioContext): Built {
+    const gain = ctx.createGain();
+    return {
+      input: gain,
+      output: gain,
+      update: (params) => gain.gain.setTargetAtTime(dbToGain(sanitizeGain(params.gainDb ?? 0)), ctx.currentTime, 0.015),
+      dispose: () => safeDisconnect(gain),
+    };
   }
 
   private buildEq(ctx: AudioContext): Built {

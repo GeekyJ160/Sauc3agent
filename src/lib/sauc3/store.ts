@@ -2,11 +2,13 @@ import { create } from "zustand";
 import { makeDemo } from "@/lib/sauc3/analyze";
 import { engine } from "@/lib/sauc3/engine";
 import {
+  makeModule,
+  MODULE_SPECS,
+  clamp,
   type AgentLine,
   type ClipInfo,
   type Fix,
   type Macros,
-  type ModuleKind,
   type TrackId,
   type TrackModel,
   type Treatment,
@@ -37,8 +39,11 @@ export type SessionState = {
   ready: boolean;
   select: (id: TrackId) => void;
   patchTrack: (id: TrackId, patch: Partial<TrackModel>) => void;
-  setParam: (kind: ModuleKind, key: string, value: number) => void;
-  toggleModule: (kind: ModuleKind) => void;
+  setParam: (id: string, key: string, value: number) => void;
+  insertGain: (afterId?: string) => void;
+  removeGain: (id: string) => void;
+  applyGainAdvice: (id: string, mode: "stage" | "match") => void;
+  toggleModule: (id: string) => void;
   moveModule: (index: number, direction: -1 | 1) => void;
   setTrim: (db: number) => void;
   setHpf: (hz: number) => void;
@@ -103,23 +108,50 @@ export const useSession = create<SessionState>((set, get) => ({
     set({
       tracks: get().tracks.map((track) => (track.id === id ? { ...track, ...patch } : track)),
     }),
-  setParam: (kind, key, value) =>
+  setParam: (id, key, value) => {
+    if (!Number.isFinite(value)) return;
     set({
       tracks: mapSelected(get(), (track) => ({
         ...track,
         custom: true,
-        rack: track.rack.map((module) =>
-          module.kind === kind ? { ...module, params: { ...module.params, [key]: value } } : module,
-        ),
+        rack: track.rack.map((module) => {
+          if (module.id !== id) return module;
+          const spec = MODULE_SPECS[module.kind].params.find((param) => param.key === key);
+          if (!spec) return module;
+          return { ...module, params: { ...module.params, [key]: clamp(value, spec.min, spec.max) } };
+        }),
       })),
+    });
+  },
+  insertGain: (afterId) => set({
+    tracks: mapSelected(get(), (track) => {
+      const rack = track.rack.slice();
+      const index = afterId ? rack.findIndex((module) => module.id === afterId) : -1;
+      if (afterId && index < 0) return track;
+      rack.splice(index + 1, 0, makeModule(track.id, "gain"));
+      return { ...track, custom: true, rack };
     }),
-  toggleModule: (kind) =>
+  }),
+  removeGain: (id) => set({
+    tracks: mapSelected(get(), (track) => ({
+      ...track, custom: true,
+      rack: track.rack.filter((module) => module.id !== id || module.kind !== "gain"),
+    })),
+  }),
+  applyGainAdvice: (id, mode) => {
+    const state = get();
+    // Synchronize first so any pending rack/parameter edit invalidates old advice.
+    engine.sync(state);
+    const advice = engine.gainAdvice(state.selectedId, id, mode);
+    if (advice) state.setParam(id, "gainDb", advice.db);
+  },
+  toggleModule: (id) =>
     set({
       tracks: mapSelected(get(), (track) => ({
         ...track,
         custom: true,
         rack: track.rack.map((module) =>
-          module.kind === kind ? { ...module, enabled: !module.enabled } : module,
+          module.id === id ? { ...module, enabled: !module.enabled } : module,
         ),
       })),
     }),
@@ -128,7 +160,7 @@ export const useSession = create<SessionState>((set, get) => ({
       tracks: mapSelected(get(), (track) => {
         const next = track.rack.slice();
         const target = index + direction;
-        if (target < 0 || target >= next.length) return track;
+        if (index < 0 || index >= next.length || target < 0 || target >= next.length) return track;
         const [item] = next.splice(index, 1);
         next.splice(target, 0, item!);
         return { ...track, custom: true, rack: next };
@@ -266,8 +298,8 @@ export const useSession = create<SessionState>((set, get) => ({
         custom: true,
         macros: { ...treatment.macros },
         hpfHz: treatment.hpfHz,
-        rack: treatment.modules.map((module) => ({
-          id: `${track.id}-${module.kind}`,
+        rack: treatment.modules.map((module, index) => ({
+          id: `${track.id}-${module.kind}-${index}`,
           kind: module.kind,
           enabled: module.enabled,
           params: { ...module.params },

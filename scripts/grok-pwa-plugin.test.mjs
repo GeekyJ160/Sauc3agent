@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { after, beforeEach } from "node:test";
 import {
   appNameFromHost,
-  createHeadInjector,
+  createHeadInjector as createProductionHeadInjector,
   grokXCreatorHeadTags,
-  injectGrokPwaHead,
+  injectGrokPwaHead as injectProductionHead,
   isDocumentPath,
   isInstallQuery,
   publicAppHost,
@@ -20,6 +21,79 @@ import {
 import { renderInstallPage } from "./grok-pwa-plugin.mjs";
 
 const TEMPLATE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+const fixtureRoots = [];
+function workspaceFixture(prefix = "grok-pwa-test-") {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  fixtureRoots.push(root);
+  return root;
+}
+after(() => {
+  for (const root of fixtureRoots) rmSync(root, { recursive: true, force: true });
+});
+
+// Unit tests must not discover the real project's site.json or public/og.*.
+// Keep site unspecified so the production filesystem fallback is still exercised.
+const EMPTY_WORKSPACE = workspaceFixture();
+function injectGrokPwaHead(html, ctx = {}) {
+  return injectProductionHead(html, { cwd: EMPTY_WORKSPACE, ...ctx });
+}
+function createHeadInjector(ctx = {}) {
+  return createProductionHeadInjector({ cwd: EMPTY_WORKSPACE, ...ctx });
+}
+
+// These tests run sequentially. Isolate inherited branding flags too; tests
+// covering explicit environment overrides can still set them and restore them.
+beforeEach((t) => {
+  const keys = [
+    "VITE_PUBLIC_HOSTNAME",
+    "VITE_OG_SERVICE_URL",
+    "VITE_PROJECT_ID",
+    "VITE_GROK_EXTENSIONS",
+    "X_CREATOR",
+    "X_CREATOR_ID",
+  ];
+  const previous = keys.map((key) => [key, process.env[key]]);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  for (const key of keys) delete process.env[key];
+});
+
+test("production cwd branding is preserved while fixture contexts stay isolated", () => {
+  const root = workspaceFixture();
+  mkdirSync(join(root, "src/lib/og"), { recursive: true });
+  mkdirSync(join(root, "public"));
+  writeFileSync(join(root, "src/lib/og/site.json"), JSON.stringify({ title: "Fixture Studio" }));
+  writeFileSync(join(root, "public/og.jpg"), "fixture card");
+
+  // A child process exercises the real default cwd without changing the test
+  // runner's working directory or touching production branding files.
+  const moduleUrl = new URL("./grok-pwa-shared.mjs", import.meta.url).href;
+  const result = JSON.parse(
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { injectGrokPwaHead, createHeadInjector } from ${JSON.stringify(moduleUrl)};
+    const html = "<html><head></head></html>";
+    const host = "wild-race.grok.me";
+    const stream = createHeadInjector({ host });
+    console.log(JSON.stringify({
+      branded: injectGrokPwaHead(html, { host }),
+      streamed: Buffer.concat([...stream.push(html), ...stream.flush()]).toString("utf8"),
+      isolated: injectGrokPwaHead(html, { host, cwd: ${JSON.stringify(EMPTY_WORKSPACE)} }),
+    }));
+    `], { cwd: root, encoding: "utf8" }),
+  );
+  for (const html of [result.branded, result.streamed]) {
+    assert.match(html, /property="og:title" content="Fixture Studio"/);
+    assert.match(html, /property="og:image" content="https:\/\/wild-race\.grok\.me\/og\.jpg"/);
+  }
+  assert.match(result.isolated, /property="og:title" content="Wild Race"/);
+  assert.match(result.isolated, /https:\/\/og\.grok\.me\/v1\/card\.png/);
+  assert.doesNotMatch(result.isolated, /Fixture Studio|wild-race\.grok\.me\/og\.jpg/);
+});
 
 test("injects before </head>", () => {
   const out = injectGrokPwaHead("<html><head><title>x</title></head><body></body></html>");
@@ -126,7 +200,7 @@ test("does not duplicate twitter:card or og:title", () => {
 test("a baked site.image is treated as a custom card", () => {
   const out = injectGrokPwaHead("<html><head></head></html>", {
     host: "wild-race.grok.me",
-    cwd: mkdtempSync(join(tmpdir(), "grok-og-image-only-")),
+    cwd: workspaceFixture("grok-og-image-only-"),
     site: { title: "Wild Race", image: "/og.jpg" },
   });
   assert.match(out, /property="og:image" content="https:\/\/wild-race\.grok\.me\/og\.jpg"/);
@@ -134,7 +208,7 @@ test("a baked site.image is treated as a custom card", () => {
 });
 
 test("baked identity does not need a workspace filesystem", () => {
-  const empty = mkdtempSync(join(tmpdir(), "grok-og-empty-"));
+  const empty = workspaceFixture("grok-og-empty-");
   const out = injectGrokPwaHead("<html><head></head></html>", {
     host: "wild-race.grok.me",
     cwd: empty,
@@ -149,7 +223,7 @@ test("baked identity does not need a workspace filesystem", () => {
 test("a public card file wins over a baked site without card=custom", () => {
   // Deploy middleware always passes a baked `site`. If that snapshot missed
   // the file, public/og.jpg must still beat the og.grok.me placeholder.
-  const root = mkdtempSync(join(tmpdir(), "grok-og-card-"));
+  const root = workspaceFixture("grok-og-card-");
   mkdirSync(join(root, "public"));
   writeFileSync(join(root, "public/og.jpg"), "x");
   const out = injectGrokPwaHead("<html><head></head></html>", {
@@ -162,7 +236,7 @@ test("a public card file wins over a baked site without card=custom", () => {
 });
 
 test("public/og.png wins when jpg is absent", () => {
-  const root = mkdtempSync(join(tmpdir(), "grok-og-png-"));
+  const root = workspaceFixture("grok-og-png-");
   mkdirSync(join(root, "public"));
   writeFileSync(join(root, "public/og.png"), "x");
   const out = injectGrokPwaHead("<html><head></head></html>", {
@@ -175,14 +249,14 @@ test("public/og.png wins when jpg is absent", () => {
 });
 
 test("resolveOgCardAsset: disk file, then bake, then empty (placeholder)", () => {
-  const empty = mkdtempSync(join(tmpdir(), "grok-og-none-"));
+  const empty = workspaceFixture("grok-og-none-");
   assert.equal(resolveOgCardAsset({}, empty), "");
   assert.equal(resolveOgCardAsset({ title: "X" }, empty), "");
 
   const baked = resolveOgCardAsset({ card: "custom", image: "/og.jpg" }, empty);
   assert.equal(baked, "/og.jpg");
 
-  const root = mkdtempSync(join(tmpdir(), "grok-og-disk-"));
+  const root = workspaceFixture("grok-og-disk-");
   mkdirSync(join(root, "public"));
   writeFileSync(join(root, "public/og.jpg"), "x");
   assert.equal(resolveOgCardAsset({}, root), "/og.jpg");
@@ -190,7 +264,7 @@ test("resolveOgCardAsset: disk file, then bake, then empty (placeholder)", () =>
 });
 
 test("snapshotOgIdentity stamps card=custom from a public card file", () => {
-  const root = mkdtempSync(join(tmpdir(), "grok-og-snap-"));
+  const root = workspaceFixture("grok-og-snap-");
   mkdirSync(join(root, "public"));
   writeFileSync(join(root, "public/og.jpg"), "x");
   const { site } = snapshotOgIdentity(root);
@@ -200,7 +274,7 @@ test("snapshotOgIdentity stamps card=custom from a public card file", () => {
 });
 
 test("snapshotOgIdentity stamps banner from public/x-banner.jpg", () => {
-  const root = mkdtempSync(join(tmpdir(), "grok-og-banner-"));
+  const root = workspaceFixture("grok-og-banner-");
   mkdirSync(join(root, "public"));
   writeFileSync(join(root, "public/x-banner.jpg"), "x");
   const { site } = snapshotOgIdentity(root);

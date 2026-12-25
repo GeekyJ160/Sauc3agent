@@ -1,4 +1,4 @@
-export type ModuleKind = "eq" | "comp" | "deess" | "sat" | "space" | "width" | "limit";
+export type ModuleKind = "eq" | "comp" | "deess" | "sat" | "space" | "width" | "limit" | "gain";
 
 export type TrackId = "lead" | "double" | "adlib" | "beat";
 
@@ -121,6 +121,13 @@ export const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G�
 export const DELAY_NOTES = ["1/16", "1/8", "1/8.", "1/4", "1/4.", "1/2"] as const;
 
 export const MODULE_SPECS: Record<ModuleKind, { title: string; index: string; params: ParamSpec[] }> = {
+  gain: {
+    title: "GAIN",
+    index: "G",
+    params: [
+      { key: "gainDb", label: "Gain", min: -36, max: 24, step: 0.1, unit: "db", defaultValue: 0 },
+    ],
+  },
   eq: {
     title: "EQ",
     index: "02",
@@ -207,7 +214,7 @@ export function makeModule(
     if (typeof value === "number") merged[key] = value;
   }
   return {
-    id: `${trackId}-${kind}`,
+    id: kind === "gain" ? `${trackId}-gain-${crypto.randomUUID()}` : `${trackId}-${kind}`,
     kind,
     enabled,
     params: merged,

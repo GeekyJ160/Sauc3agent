@@ -13,6 +13,7 @@ import {
   Upload,
 } from "lucide-react";
 import { Fader, Knob, MeterBridge } from "@/components/sauc3/controls";
+import { StageReadout } from "@/components/sauc3/stage-readout";
 import { LiveMic, SpokenLine } from "@/components/sauc3/mic";
 import { engine } from "@/lib/sauc3/engine";
 import {
@@ -470,18 +471,22 @@ export function Sauc3App() {
                 </div>
               </div>
 
+              <button type="button" className="min-h-11 rounded-well bg-signal px-3 text-sm font-medium text-bg"
+                onClick={() => useSession.getState().insertGain()}>
+                Insert gain at rack start
+              </button>
               {mode === "simple" ? (
                 <div className="flex flex-wrap gap-2">
-                  {track.rack.map((module) => (
+                  {track.rack.map((module, index) => (
                     <button
                       key={module.id}
                       type="button"
-                      onClick={() => useSession.getState().toggleModule(module.kind)}
+                      onClick={() => useSession.getState().toggleModule(module.id)}
                       className={`h-11 rounded-full px-4 text-sm tracking-widest ${
                         module.enabled ? "bg-signal text-bg" : "bg-face text-muted shadow-ring"
                       }`}
                     >
-                      {MODULE_SPECS[module.kind].title}
+                      {MODULE_SPECS[module.kind].title} · {index + 1}
                     </button>
                   ))}
                 </div>
@@ -489,13 +494,13 @@ export function Sauc3App() {
                 track.rack.map((module, index) => {
                   const spec = MODULE_SPECS[module.kind];
                   return (
-                    <article key={module.id} className="rounded-panel bg-face p-3 shadow-ring">
+                    <article key={module.id} data-module-id={module.id} data-module-kind={module.kind} className="rounded-panel bg-face p-3 shadow-ring">
                       <div className="mb-2 flex items-center gap-2">
                         <button
                           type="button"
-                          aria-label={module.enabled ? `Bypass ${spec.title}` : `Enable ${spec.title}`}
+                          aria-label={module.enabled ? `Bypass ${spec.title} ${index + 1}` : `Enable ${spec.title} ${index + 1}`}
                           aria-pressed={module.enabled}
-                          onClick={() => useSession.getState().toggleModule(module.kind)}
+                          onClick={() => useSession.getState().toggleModule(module.id)}
                           className={`grid size-11 place-items-center rounded-full ${
                             module.enabled ? "bg-signal text-bg" : "bg-inset text-muted"
                           }`}
@@ -503,18 +508,18 @@ export function Sauc3App() {
                           <Power className="size-4" />
                         </button>
                         <span className="font-mono-num text-xs text-muted">{spec.index}</span>
-                        <h3 className="text-sm font-semibold tracking-widest">{spec.title}</h3>
+                        <h3 className="text-sm font-semibold tracking-widest">{spec.title} · {index + 1}</h3>
                         {!module.enabled ? <span className="text-xs text-muted">Bypassed</span> : null}
                         <div className="ml-auto flex gap-1">
                           <IconButton
-                            label={`Move ${spec.title} earlier`}
+                            label={`Move ${spec.title} ${index + 1} earlier`}
                             disabled={index === 0}
                             onClick={() => useSession.getState().moveModule(index, -1)}
                           >
                             <ChevronUp className="size-4" />
                           </IconButton>
                           <IconButton
-                            label={`Move ${spec.title} later`}
+                            label={`Move ${spec.title} ${index + 1} later`}
                             disabled={index === track.rack.length - 1}
                             onClick={() => useSession.getState().moveModule(index, 1)}
                           >
@@ -533,9 +538,21 @@ export function Sauc3App() {
                             step={param.step}
                             display={fmtParam(param, module.params[param.key] ?? param.defaultValue)}
                             defaultValue={param.defaultValue}
-                            onChange={(value) => useSession.getState().setParam(module.kind, param.key, value)}
+                            onChange={(value) => useSession.getState().setParam(module.id, param.key, value)}
                           />
                         ))}
+                      </div>
+                      <StageReadout trackId={track.id} module={module} />
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button type="button" className="min-h-11 rounded-well bg-inset px-3 text-sm text-fg"
+                          onClick={() => useSession.getState().insertGain(module.id)}>
+                          Insert gain after {spec.title} · {index + 1}
+                        </button>
+                        {module.kind === "gain" ? (
+                          <button type="button" className="min-h-11 rounded-well bg-inset px-3 text-sm text-fg"
+                            aria-label={`Remove gain ${index + 1}`}
+                            onClick={() => useSession.getState().removeGain(module.id)}>Remove gain</button>
+                        ) : null}
                       </div>
                     </article>
                   );
